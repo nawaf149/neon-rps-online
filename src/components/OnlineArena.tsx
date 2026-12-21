@@ -43,6 +43,9 @@ const LOSE_SPARK_COLORS = ['#ff007f', '#9d4edd'];
 const REVEAL_SHAKE_MS = 900;
 const REVEAL_SECOND_TICK_MS = 350;
 const POST_ROUND_RESET_MS = 1800;
+const CONNECT_TIMEOUT_MS = 4500;
+const MAX_CONNECT_ATTEMPTS = 3;
+const RETRY_DELAY_MS = 500;
 
 export function OnlineArena({
   soundEnabled,
@@ -82,12 +85,25 @@ export function OnlineArena({
   const revealTimerRef = useRef<number | null>(null);
   const postRoundTimerRef = useRef<number | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const connectTimerRef = useRef<number | null>(null);
+  const retryTimerRef = useRef<number | null>(null);
   const intentionalCloseRef = useRef(false);
   const myChoiceRef = useRef<ChoiceKey | null>(null);
   const onBurstRef = useRef(onBurst);
 
   myChoiceRef.current = myChoice;
   onBurstRef.current = onBurst;
+
+  const clearConnectionTimers = useCallback(() => {
+    if (connectTimerRef.current !== null) {
+      window.clearTimeout(connectTimerRef.current);
+      connectTimerRef.current = null;
+    }
+    if (retryTimerRef.current !== null) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+  }, []);
 
   const clearTimers = useCallback(() => {
     if (shakeTickTimerRef.current !== null) {
@@ -106,7 +122,8 @@ export function OnlineArena({
       window.clearTimeout(copyTimerRef.current);
       copyTimerRef.current = null;
     }
-  }, []);
+    clearConnectionTimers();
+  }, [clearConnectionTimers]);
 
   useEffect(() => {
     if (screen === 'lobby') {
@@ -120,6 +137,7 @@ export function OnlineArena({
 
   const closeSocket = useCallback(() => {
     intentionalCloseRef.current = true;
+    clearConnectionTimers();
     const ws = wsRef.current;
     wsRef.current = null;
     if (ws) {
@@ -132,7 +150,7 @@ export function OnlineArena({
         // Ignore close errors.
       }
     }
-  }, []);
+  }, [clearConnectionTimers]);
 
   useEffect(() => {
     return () => {
@@ -335,55 +353,112 @@ export function OnlineArena({
   const handleServerMessageRef = useRef(handleServerMessage);
   handleServerMessageRef.current = handleServerMessage;
 
-  const ensureSocketAndSend = useCallback((action: ClientToServerMessage) => {
-    const existing = wsRef.current;
-    if (existing && existing.readyState === WebSocket.OPEN) {
-      existing.send(JSON.stringify(action));
-      return;
-    }
-
-    pendingActionRef.current = action;
-    intentionalCloseRef.current = false;
-
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}/ws`;
-
-    const ws = new WebSocket(wsUrl);
-    wsRef.current = ws;
-
-    ws.onopen = () => {
-      const pending = pendingActionRef.current;
-      pendingActionRef.current = null;
-      if (pending && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify(pending));
+  const ensureSocketAndSend = useCallback(
+    (action: ClientToServerMessage) => {
+      const existing = wsRef.current;
+      if (existing && existing.readyState === WebSocket.OPEN) {
+        existing.send(JSON.stringify(action));
+        return;
       }
-    };
 
-    ws.onmessage = (event) => {
-      try {
-        const parsed = JSON.parse(String(event.data)) as ServerToClientMessage;
-        handleServerMessageRef.current(parsed);
-      } catch {
-        // Ignore malformed server frames.
-      }
-    };
+      clearConnectionTimers();
+      pendingActionRef.current = action;
+      intentionalCloseRef.current = false;
 
-    ws.onerror = () => {
-      setIsConnecting(false);
-      setLobbyStatus('تعذر الاتصال بخادم اللعب، حاول مجدداً.');
-    };
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const wsUrl = `${protocol}//${window.location.host}/ws`;
 
-    ws.onclose = () => {
-      if (wsRef.current === ws) {
-        wsRef.current = null;
-      }
-      if (!intentionalCloseRef.current) {
-        setIsConnecting(false);
-        setOpponentConnected(false);
-        setResultText('انقطع الاتصال بالخادم، أعد الدخول للغرفة.');
-      }
-    };
-  }, []);
+      const attemptConnect = (attempt: number) => {
+        if (intentionalCloseRef.current) return;
+
+        if (attempt > 1) {
+          setLobbyStatus(
+            `جاري إعادة محاولة الاتصال (${attempt}/${MAX_CONNECT_ATTEMPTS})...`,
+          );
+        }
+
+        const ws = new WebSocket(wsUrl);
+        wsRef.current = ws;
+        let settled = false;
+
+        const scheduleRetry = () => {
+          if (settled || intentionalCloseRef.current) return;
+          settled = true;
+          clearConnectionTimers();
+          if (wsRef.current === ws) {
+            wsRef.current = null;
+          }
+          try {
+            ws.close();
+          } catch {
+            // Ignore close errors on failed attempts.
+          }
+
+          if (attempt < MAX_CONNECT_ATTEMPTS) {
+            retryTimerRef.current = window.setTimeout(() => {
+              attemptConnect(attempt + 1);
+            }, RETRY_DELAY_MS);
+          } else {
+            setIsConnecting(false);
+            setLobbyStatus('تعذر الاتصال بخادم اللعب، حاول مجدداً.');
+          }
+        };
+
+        connectTimerRef.current = window.setTimeout(() => {
+          if (!settled && ws.readyState !== WebSocket.OPEN) {
+            scheduleRetry();
+          }
+        }, CONNECT_TIMEOUT_MS);
+
+        ws.onopen = () => {
+          if (settled) {
+            ws.close();
+            return;
+          }
+          settled = true;
+          clearConnectionTimers();
+          const pending = pendingActionRef.current;
+          pendingActionRef.current = null;
+          if (pending && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify(pending));
+          }
+        };
+
+        ws.onmessage = (event) => {
+          try {
+            const parsed = JSON.parse(String(event.data)) as ServerToClientMessage;
+            handleServerMessageRef.current(parsed);
+          } catch {
+            // Ignore malformed server frames.
+          }
+        };
+
+        ws.onerror = () => {
+          if (!settled) {
+            scheduleRetry();
+          }
+        };
+
+        ws.onclose = () => {
+          if (!settled) {
+            scheduleRetry();
+            return;
+          }
+          if (wsRef.current === ws) {
+            wsRef.current = null;
+          }
+          if (!intentionalCloseRef.current) {
+            setIsConnecting(false);
+            setOpponentConnected(false);
+            setResultText('انقطع الاتصال بالخادم، أعد الدخول للغرفة.');
+          }
+        };
+      };
+
+      attemptConnect(1);
+    },
+    [clearConnectionTimers],
+  );
 
   const handleCreateRoom = () => {
     setLobbyStatus('جاري إنشاء الغرفة...');
