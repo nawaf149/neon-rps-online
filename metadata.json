@@ -1,0 +1,6 @@
+{
+  "name": "حجرة ورقة مقص | Neon Cyber Edition",
+  "description": "لعبة حجرة ورقة مقص بتصميم نيون سايبر باللغة العربية مع مؤثرات بصرية وصوتية وأنماط لعب متعددة.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
