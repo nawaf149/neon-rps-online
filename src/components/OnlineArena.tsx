@@ -1,10 +1,15 @@
+import type { RealtimeChannel } from '@supabase/supabase-js';
 import {
+  AlertTriangle,
+  Bot,
   Check,
   Copy,
+  Lock,
   LogOut,
   Plus,
   Rocket,
   RotateCcw,
+  ShieldCheck,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -17,10 +22,20 @@ import {
 } from 'react';
 import { cyberAudio } from '../game/audio';
 import {
+  computeCommitHash,
+  evaluateRoundIntegrity,
+  generateSalt,
+  getSupabaseChannelName,
+  isValidHexHash,
+  REVEAL_TIMEOUT_MS,
+  shortHash,
+  type CommitPayload,
+  type RevealPayload,
+} from '../game/commitReveal';
+import {
+  generateRoomCode,
   getMultiplayerOutcomeMessage,
   normalizeRoomCode,
-  type ClientToServerMessage,
-  type ServerToClientMessage,
 } from '../game/multiplayer';
 import {
   CHOICE_KEYS,
@@ -28,12 +43,33 @@ import {
   type ChoiceKey,
   type RoundOutcome,
 } from '../game/rules';
+import { getSupabaseStatus } from '../game/supabaseClient';
 
 interface OnlineArenaProps {
   soundEnabled: boolean;
   onToggleSound: () => void;
   onBurst: (colors: readonly string[], count?: number, spread?: number) => void;
   onStateChange?: (state: 'lobby' | 'playing' | 'resolving') => void;
+  onSwitchToCpu?: () => void;
+}
+
+interface PresenceMeta {
+  playerId: string;
+  joinedAt: number;
+}
+
+interface MyRoundData {
+  roundId: number;
+  choice: ChoiceKey;
+  salt: string;
+  hash: string;
+  revealSent: boolean;
+}
+
+interface OppRoundData {
+  roundId: number;
+  hash: string | null;
+  reveal: RevealPayload | null;
 }
 
 const WIN_CONFETTI_COLORS = ['#00f3ff', '#00ff88', '#ffdd00', '#ffffff'];
@@ -42,17 +78,26 @@ const LOSE_SPARK_COLORS = ['#ff007f', '#9d4edd'];
 
 const REVEAL_SHAKE_MS = 900;
 const REVEAL_SECOND_TICK_MS = 350;
-const POST_ROUND_RESET_MS = 1800;
-const CONNECT_TIMEOUT_MS = 4500;
-const MAX_CONNECT_ATTEMPTS = 3;
-const RETRY_DELAY_MS = 500;
+const POST_ROUND_RESET_MS = 1900;
+const POST_CHEAT_RESET_MS = 2600;
+const JOIN_TIMEOUT_MS = 7000;
+
+function createPlayerId(): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID();
+  }
+  return `p-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 export function OnlineArena({
   soundEnabled,
   onToggleSound,
   onBurst,
   onStateChange,
+  onSwitchToCpu,
 }: OnlineArenaProps) {
+  const supabaseStatus = getSupabaseStatus();
+
   const [screen, setScreen] = useState<'lobby' | 'room'>('lobby');
   const [roomCode, setRoomCode] = useState('');
   const [joinInput, setJoinInput] = useState('');
@@ -60,14 +105,19 @@ export function OnlineArena({
   const [isConnecting, setIsConnecting] = useState(false);
 
   const [opponentConnected, setOpponentConnected] = useState(false);
+  const [roundId, setRoundId] = useState(1);
   const [myScore, setMyScore] = useState(0);
   const [oppScore, setOppScore] = useState(0);
   const [draws, setDraws] = useState(0);
 
   const [myChoice, setMyChoice] = useState<ChoiceKey | null>(null);
+  const [myCommitShort, setMyCommitShort] = useState('');
   const [opponentReady, setOpponentReady] = useState(false);
   const [isRevealing, setIsRevealing] = useState(false);
-  const [lastOutcome, setLastOutcome] = useState<RoundOutcome | null>(null);
+  const [lastOutcome, setLastOutcome] = useState<RoundOutcome | 'cheat' | null>(
+    null,
+  );
+  const [integrityNote, setIntegrityNote] = useState('');
 
   const [playerHand, setPlayerHand] = useState('✊');
   const [oppHand, setOppHand] = useState('❓');
@@ -79,33 +129,26 @@ export function OnlineArena({
   const [myBumpKey, setMyBumpKey] = useState(0);
   const [oppBumpKey, setOppBumpKey] = useState(0);
 
-  const wsRef = useRef<WebSocket | null>(null);
-  const pendingActionRef = useRef<ClientToServerMessage | null>(null);
+  const playerIdRef = useRef<string>(createPlayerId());
+  const channelRef = useRef<RealtimeChannel | null>(null);
+  const roundIdRef = useRef(1);
+  const myRoundRef = useRef<MyRoundData | null>(null);
+  const oppRoundRef = useRef<OppRoundData | null>(null);
+  const resolvingRoundRef = useRef<number | null>(null);
+  const hadOpponentRef = useRef(false);
+  const isJoiningRef = useRef(false);
+
   const shakeTickTimerRef = useRef<number | null>(null);
   const revealTimerRef = useRef<number | null>(null);
   const postRoundTimerRef = useRef<number | null>(null);
+  const revealTimeoutRef = useRef<number | null>(null);
   const copyTimerRef = useRef<number | null>(null);
-  const connectTimerRef = useRef<number | null>(null);
-  const retryTimerRef = useRef<number | null>(null);
-  const intentionalCloseRef = useRef(false);
-  const myChoiceRef = useRef<ChoiceKey | null>(null);
+  const joinTimeoutRef = useRef<number | null>(null);
   const onBurstRef = useRef(onBurst);
 
-  myChoiceRef.current = myChoice;
   onBurstRef.current = onBurst;
 
-  const clearConnectionTimers = useCallback(() => {
-    if (connectTimerRef.current !== null) {
-      window.clearTimeout(connectTimerRef.current);
-      connectTimerRef.current = null;
-    }
-    if (retryTimerRef.current !== null) {
-      window.clearTimeout(retryTimerRef.current);
-      retryTimerRef.current = null;
-    }
-  }, []);
-
-  const clearTimers = useCallback(() => {
+  const clearRoundTimers = useCallback(() => {
     if (shakeTickTimerRef.current !== null) {
       window.clearTimeout(shakeTickTimerRef.current);
       shakeTickTimerRef.current = null;
@@ -118,12 +161,45 @@ export function OnlineArena({
       window.clearTimeout(postRoundTimerRef.current);
       postRoundTimerRef.current = null;
     }
+    if (revealTimeoutRef.current !== null) {
+      window.clearTimeout(revealTimeoutRef.current);
+      revealTimeoutRef.current = null;
+    }
+  }, []);
+
+  const clearAllTimers = useCallback(() => {
+    clearRoundTimers();
     if (copyTimerRef.current !== null) {
       window.clearTimeout(copyTimerRef.current);
       copyTimerRef.current = null;
     }
-    clearConnectionTimers();
-  }, [clearConnectionTimers]);
+    if (joinTimeoutRef.current !== null) {
+      window.clearTimeout(joinTimeoutRef.current);
+      joinTimeoutRef.current = null;
+    }
+  }, [clearRoundTimers]);
+
+  const leaveChannel = useCallback(async () => {
+    const channel = channelRef.current;
+    channelRef.current = null;
+    hadOpponentRef.current = false;
+    isJoiningRef.current = false;
+    if (!channel) return;
+
+    try {
+      await channel.untrack();
+    } catch {
+      // Ignore untrack error.
+    }
+    const client = getSupabaseStatus().client;
+    if (client) {
+      try {
+        await client.removeChannel(channel);
+      } catch {
+        // Ignore removeChannel error.
+      }
+    }
+  }, []);
 
   useEffect(() => {
     if (screen === 'lobby') {
@@ -135,335 +211,456 @@ export function OnlineArena({
     }
   }, [isRevealing, onStateChange, screen]);
 
-  const closeSocket = useCallback(() => {
-    intentionalCloseRef.current = true;
-    clearConnectionTimers();
-    const ws = wsRef.current;
-    wsRef.current = null;
-    if (ws) {
-      try {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'leave_room' } satisfies ClientToServerMessage));
-        }
-        ws.close();
-      } catch {
-        // Ignore close errors.
-      }
-    }
-  }, [clearConnectionTimers]);
-
   useEffect(() => {
     return () => {
-      clearTimers();
-      closeSocket();
+      clearAllTimers();
+      void leaveChannel();
     };
-  }, [clearTimers, closeSocket]);
+  }, [clearAllTimers, leaveChannel]);
 
-  const handleServerMessage = useCallback(
-    (msg: ServerToClientMessage) => {
-      switch (msg.type) {
-        case 'room_created': {
-          setIsConnecting(false);
-          setLobbyStatus('');
-          setRoomCode(msg.code);
-          setScreen('room');
-          setOpponentConnected(false);
-          setMyScore(0);
-          setOppScore(0);
-          setDraws(0);
-          setMyChoice(null);
-          setOpponentReady(false);
-          setIsRevealing(false);
-          setLastOutcome(null);
-          setPlayerHand('✊');
-          setOppHand('❓');
-          setPlayerTag('اختيارك');
-          setOppTag('في الانتظار...');
-          setResultText(`بانتظار دخول خويك بالرمز: ${msg.code}`);
-          cyberAudio.playReset();
-          break;
-        }
+  const advanceToNextRound = useCallback(
+    (nextRoundNumber: number, keepConnectedMessage = true) => {
+      roundIdRef.current = nextRoundNumber;
+      myRoundRef.current = null;
+      oppRoundRef.current = null;
+      resolvingRoundRef.current = null;
+      setRoundId(nextRoundNumber);
+      setMyChoice(null);
+      setMyCommitShort('');
+      setOpponentReady(false);
+      setIsRevealing(false);
+      setLastOutcome(null);
+      setIntegrityNote('');
+      setPlayerTag('اختيارك');
+      setOppTag(hadOpponentRef.current ? 'متصل' : 'في الانتظار...');
+      if (keepConnectedMessage) {
+        setResultText('اختر حركتك للجولة التالية!');
+      }
+    },
+    [],
+  );
 
-        case 'room_joined': {
-          setIsConnecting(false);
-          setLobbyStatus('');
-          setRoomCode(msg.code);
-          setScreen('room');
-          setOpponentConnected(msg.opponentConnected);
-          setMyScore(msg.myScore);
-          setOppScore(msg.oppScore);
-          setDraws(msg.draws);
-          setMyChoice(null);
-          setOpponentReady(false);
-          setIsRevealing(false);
-          setLastOutcome(null);
-          setPlayerHand('✊');
-          setOppHand(msg.opponentConnected ? '✊' : '❓');
-          setPlayerTag('اختيارك');
-          setOppTag(msg.opponentConnected ? 'متصل' : 'في الانتظار...');
-          setResultText(
-            msg.opponentConnected
-              ? 'تم الاتصال! اختر حركتك الآن 🔥'
-              : `بانتظار دخول خويك بالرمز: ${msg.code}`,
-          );
+  const cancelRoundAsCheat = useCallback(
+    (activeRoundId: number, message: string) => {
+      if (resolvingRoundRef.current === activeRoundId) return;
+      resolvingRoundRef.current = activeRoundId;
+      clearRoundTimers();
+      setIsRevealing(false);
+      setLastOutcome('cheat');
+      setIntegrityNote('أُلغيت الجولة — لم تُحتسب أي نقطة');
+      setResultText(message);
+      setPlayerHand('⚠️');
+      setOppHand('⚠️');
+      cyberAudio.playLose();
+
+      postRoundTimerRef.current = window.setTimeout(() => {
+        advanceToNextRound(activeRoundId + 1);
+      }, POST_CHEAT_RESET_MS);
+    },
+    [advanceToNextRound, clearRoundTimers],
+  );
+
+  const attemptResolveRound = useCallback(
+    async (activeRoundId: number) => {
+      const myData = myRoundRef.current;
+      const oppData = oppRoundRef.current;
+      if (!myData || !oppData || myData.roundId !== activeRoundId || oppData.roundId !== activeRoundId) {
+        return;
+      }
+      if (!oppData.hash || !oppData.reveal) return;
+      if (resolvingRoundRef.current === activeRoundId) return;
+
+      resolvingRoundRef.current = activeRoundId;
+      if (revealTimeoutRef.current !== null) {
+        window.clearTimeout(revealTimeoutRef.current);
+        revealTimeoutRef.current = null;
+      }
+
+      const integrity = await evaluateRoundIntegrity({
+        roundId: activeRoundId,
+        myCommitHash: myData.hash,
+        myChoice: myData.choice,
+        mySalt: myData.salt,
+        oppCommitHash: oppData.hash,
+        oppReveal: oppData.reveal,
+      });
+
+      if (!integrity.valid) {
+        resolvingRoundRef.current = null;
+        cancelRoundAsCheat(activeRoundId, integrity.message);
+        return;
+      }
+
+      const oppChoice = oppData.reveal.choice;
+      setIsRevealing(true);
+      setOpponentReady(false);
+      setLastOutcome(null);
+      setPlayerHand('✊');
+      setOppHand('✊');
+      setPlayerTag('اختيارك');
+      setOppTag('خصمك');
+      setIntegrityNote('تم التحقق من SHA-256 ✓');
+      setResultText('1... 2... 3!');
+
+      cyberAudio.playShakeTick(1);
+      shakeTickTimerRef.current = window.setTimeout(() => {
+        cyberAudio.playShakeTick(2);
+      }, REVEAL_SECOND_TICK_MS);
+
+      revealTimerRef.current = window.setTimeout(() => {
+        setIsRevealing(false);
+        setPlayerHand(CHOICES[myData.choice].emoji);
+        setOppHand(CHOICES[oppChoice].emoji);
+        setLastOutcome(integrity.outcome);
+        setPopKey((k) => k + 1);
+        setResultText(getMultiplayerOutcomeMessage(integrity.outcome));
+
+        if (integrity.outcome === 'win') {
+          setMyScore((s) => s + 1);
+          setMyBumpKey((k) => k + 1);
+          onBurstRef.current(WIN_CONFETTI_COLORS, 70, 14);
           cyberAudio.playWin();
-          break;
+        } else if (integrity.outcome === 'lose') {
+          setOppScore((s) => s + 1);
+          setOppBumpKey((k) => k + 1);
+          onBurstRef.current(LOSE_SPARK_COLORS, 26, 10);
+          cyberAudio.playLose();
+        } else {
+          setDraws((d) => d + 1);
+          onBurstRef.current(DRAW_SPARK_COLORS, 18, 9);
+          cyberAudio.playDraw();
         }
 
-        case 'opponent_joined': {
-          setOpponentConnected(true);
-          setMyChoice(null);
-          setOpponentReady(false);
-          setIsRevealing(false);
-          setLastOutcome(null);
-          setPlayerHand('✊');
-          setOppHand('✊');
-          setPlayerTag('اختيارك');
-          setOppTag('متصل');
-          setResultText('تم الاتصال! اختر حركتك الآن 🔥');
-          cyberAudio.playWin();
-          break;
+        postRoundTimerRef.current = window.setTimeout(() => {
+          advanceToNextRound(activeRoundId + 1);
+        }, POST_ROUND_RESET_MS);
+      }, REVEAL_SHAKE_MS);
+    },
+    [advanceToNextRound, cancelRoundAsCheat],
+  );
+
+  const sendRevealIfReady = useCallback(async () => {
+    const channel = channelRef.current;
+    const myData = myRoundRef.current;
+    const oppData = oppRoundRef.current;
+    const activeRoundId = roundIdRef.current;
+
+    if (
+      !channel ||
+      !myData ||
+      !oppData ||
+      !oppData.hash ||
+      myData.roundId !== activeRoundId ||
+      oppData.roundId !== activeRoundId ||
+      myData.revealSent
+    ) {
+      return;
+    }
+
+    myData.revealSent = true;
+    setIntegrityNote('تم استلام التشفيرين — جاري التحقق والكشف...');
+    setResultText('جاري التحقق من التشفير...');
+
+    if (revealTimeoutRef.current !== null) {
+      window.clearTimeout(revealTimeoutRef.current);
+    }
+    revealTimeoutRef.current = window.setTimeout(() => {
+      if (resolvingRoundRef.current !== activeRoundId) {
+        cancelRoundAsCheat(
+          activeRoundId,
+          'تم إلغاء الجولة: تأخر الخصم في الكشف (محاولة غش محتملة) ⚠️',
+        );
+      }
+    }, REVEAL_TIMEOUT_MS);
+
+    const payload: RevealPayload = {
+      senderId: playerIdRef.current,
+      roundId: activeRoundId,
+      choice: myData.choice,
+      salt: myData.salt,
+    };
+
+    try {
+      await channel.send({
+        type: 'broadcast',
+        event: 'reveal',
+        payload,
+      });
+    } catch {
+      cancelRoundAsCheat(
+        activeRoundId,
+        'تم إلغاء الجولة بسبب انقطاع إرسال الكشف.',
+      );
+      return;
+    }
+
+    if (oppData.reveal) {
+      void attemptResolveRound(activeRoundId);
+    }
+  }, [attemptResolveRound, cancelRoundAsCheat]);
+
+  const sendRevealIfReadyRef = useRef(sendRevealIfReady);
+  sendRevealIfReadyRef.current = sendRevealIfReady;
+  const attemptResolveRoundRef = useRef(attemptResolveRound);
+  attemptResolveRoundRef.current = attemptResolveRound;
+  const cancelRoundAsCheatRef = useRef(cancelRoundAsCheat);
+  cancelRoundAsCheatRef.current = cancelRoundAsCheat;
+  const clearRoundTimersRef = useRef(clearRoundTimers);
+  clearRoundTimersRef.current = clearRoundTimers;
+
+  const applyResetState = useCallback(() => {
+    clearRoundTimersRef.current();
+    roundIdRef.current = 1;
+    myRoundRef.current = null;
+    oppRoundRef.current = null;
+    resolvingRoundRef.current = null;
+    setRoundId(1);
+    setMyScore(0);
+    setOppScore(0);
+    setDraws(0);
+    setMyChoice(null);
+    setMyCommitShort('');
+    setOpponentReady(false);
+    setIsRevealing(false);
+    setLastOutcome(null);
+    setIntegrityNote('');
+    setPlayerHand('✊');
+    setOppHand(hadOpponentRef.current ? '✊' : '❓');
+    setPlayerTag('اختيارك');
+    setOppTag(hadOpponentRef.current ? 'متصل' : 'في الانتظار...');
+    setResultText('تم تصفير النتيجة! ابدأوا من جديد');
+    cyberAudio.playReset();
+  }, []);
+
+  const connectToRoom = useCallback(
+    async (rawCode: string, isCreator: boolean) => {
+      const { client, isConfigured } = getSupabaseStatus();
+      if (!client || !isConfigured) {
+        setLobbyStatus(
+          'أضف VITE_SUPABASE_URL و VITE_SUPABASE_ANON_KEY أولاً لتفعيل الأونلاين.',
+        );
+        return;
+      }
+
+      const code = normalizeRoomCode(rawCode);
+      if (!code) {
+        setLobbyStatus('اكتب رمز الغرفة أولاً!');
+        return;
+      }
+
+      await leaveChannel();
+      clearRoundTimers();
+
+      const myId = playerIdRef.current;
+      const joinedAt = Date.now();
+      const channelName = getSupabaseChannelName(code);
+
+      setIsConnecting(true);
+      isJoiningRef.current = true;
+      setLobbyStatus(isCreator ? 'جاري إنشاء الغرفة...' : 'جاري الاتصال بالغرفة...');
+
+      const channel = client.channel(channelName, {
+        config: {
+          broadcast: { self: false, ack: true },
+          presence: { key: myId },
+        },
+      });
+      channelRef.current = channel;
+
+      joinTimeoutRef.current = window.setTimeout(() => {
+        if (isJoiningRef.current) {
+          isJoiningRef.current = false;
+          setIsConnecting(false);
+          setLobbyStatus('انتهت مهلة الاتصال بـ Supabase Realtime، حاول مجدداً.');
+          void leaveChannel();
+        }
+      }, JOIN_TIMEOUT_MS);
+
+      channel.on('presence', { event: 'sync' }, () => {
+        const state = channel.presenceState<PresenceMeta>();
+        const members: PresenceMeta[] = [];
+
+        for (const [key, entries] of Object.entries(state)) {
+          if (!entries || entries.length === 0) continue;
+          const entry = entries[0];
+          members.push({
+            playerId: entry.playerId || key,
+            joinedAt: typeof entry.joinedAt === 'number' ? entry.joinedAt : 0,
+          });
         }
 
-        case 'choice_locked': {
-          setMyChoice(msg.choice);
-          setPlayerHand('🔒');
-          setPlayerTag('جاهز ✅');
-          setResultText((prev) =>
-            prev === 'جاري كشف النتيجة...' || prev === '1... 2... 3!'
-              ? prev
-              : 'تم الاختيار! بانتظار خصمك...',
-          );
-          cyberAudio.playShakeTick(1);
-          break;
-        }
+        members.sort((a, b) => {
+          if (a.joinedAt !== b.joinedAt) return a.joinedAt - b.joinedAt;
+          return a.playerId.localeCompare(b.playerId);
+        });
 
-        case 'opponent_ready': {
-          setOpponentReady(true);
-          setOppTag('جاهز ✅');
-          if (!myChoiceRef.current) {
-            setResultText('خصمك اختار! دورك الحين ⚡');
-          } else {
-            setResultText('جاري كشف النتيجة...');
+        const myRank = members.findIndex((m) => m.playerId === myId);
+        if (members.length > 2 && myRank >= 2) {
+          if (joinTimeoutRef.current !== null) {
+            window.clearTimeout(joinTimeoutRef.current);
+            joinTimeoutRef.current = null;
           }
-          cyberAudio.playShakeTick(2);
-          break;
+          setIsConnecting(false);
+          setScreen('lobby');
+          setLobbyStatus('الغرفة ممتلئة بلاعبين بالفعل (الحد الأقصى 2).');
+          void leaveChannel();
+          return;
         }
 
-        case 'round_result': {
-          clearTimers();
-          setIsRevealing(true);
-          setOpponentReady(false);
-          setLastOutcome(null);
-          setPlayerHand('✊');
-          setOppHand('✊');
-          setPlayerTag('اختيارك');
-          setOppTag('خصمك');
-          setResultText('1... 2... 3!');
-
-          cyberAudio.playShakeTick(1);
-          shakeTickTimerRef.current = window.setTimeout(() => {
-            cyberAudio.playShakeTick(2);
-          }, REVEAL_SECOND_TICK_MS);
-
-          revealTimerRef.current = window.setTimeout(() => {
-            setIsRevealing(false);
-            setPlayerHand(CHOICES[msg.myChoice].emoji);
-            setOppHand(CHOICES[msg.oppChoice].emoji);
-            setLastOutcome(msg.outcome);
-            setMyScore(msg.myScore);
-            setOppScore(msg.oppScore);
-            setDraws(msg.draws);
-            setPopKey((k) => k + 1);
-            setResultText(getMultiplayerOutcomeMessage(msg.outcome));
-
-            if (msg.outcome === 'win') {
-              setMyBumpKey((k) => k + 1);
-              onBurstRef.current(WIN_CONFETTI_COLORS, 70, 14);
-              cyberAudio.playWin();
-            } else if (msg.outcome === 'lose') {
-              setOppBumpKey((k) => k + 1);
-              onBurstRef.current(LOSE_SPARK_COLORS, 26, 10);
-              cyberAudio.playLose();
-            } else {
-              onBurstRef.current(DRAW_SPARK_COLORS, 18, 9);
-              cyberAudio.playDraw();
-            }
-
-            postRoundTimerRef.current = window.setTimeout(() => {
-              setMyChoice(null);
-              setOpponentReady(false);
-              setPlayerTag('اختيارك');
-              setOppTag('متصل');
-              setLastOutcome(null);
-              setResultText('اختر حركتك للجولة التالية!');
-            }, POST_ROUND_RESET_MS);
-          }, REVEAL_SHAKE_MS);
-          break;
-        }
-
-        case 'scores_reset': {
-          clearTimers();
-          setIsRevealing(false);
-          setMyScore(0);
-          setOppScore(0);
-          setDraws(0);
-          setMyChoice(null);
-          setOpponentReady(false);
-          setLastOutcome(null);
-          setPlayerHand('✊');
-          setOppHand(opponentConnected ? '✊' : '❓');
-          setPlayerTag('اختيارك');
-          setOppTag(opponentConnected ? 'متصل' : 'في الانتظار...');
-          setResultText('تم تصفير النتيجة! ابدأوا من جديد');
-          cyberAudio.playReset();
-          break;
-        }
-
-        case 'opponent_left': {
-          clearTimers();
-          setIsRevealing(false);
+        const otherConnected = members.some((m) => m.playerId !== myId);
+        if (otherConnected) {
+          if (!hadOpponentRef.current) {
+            hadOpponentRef.current = true;
+            setOpponentConnected(true);
+            setOppHand('✊');
+            setOppTag('متصل');
+            setResultText('تم الاتصال! اختر حركتك الآن 🔥');
+            cyberAudio.playWin();
+          }
+        } else if (hadOpponentRef.current) {
+          hadOpponentRef.current = false;
+          clearRoundTimersRef.current();
+          myRoundRef.current = null;
+          oppRoundRef.current = null;
+          resolvingRoundRef.current = null;
           setOpponentConnected(false);
           setOpponentReady(false);
           setMyChoice(null);
+          setMyCommitShort('');
+          setIsRevealing(false);
           setLastOutcome(null);
+          setIntegrityNote('');
           setPlayerHand('✊');
           setOppHand('❓');
           setPlayerTag('اختيارك');
           setOppTag('منفصل');
           setResultText('انفصل اللاعب الآخر عن الغرفة.');
           cyberAudio.playLose();
-          break;
         }
+      });
 
-        case 'room_error': {
-          setIsConnecting(false);
-          if (screen === 'lobby') {
-            setLobbyStatus(msg.message);
-          } else {
-            setResultText(msg.message);
-          }
-          break;
-        }
-      }
-    },
-    [clearTimers, opponentConnected, screen],
-  );
-
-  const handleServerMessageRef = useRef(handleServerMessage);
-  handleServerMessageRef.current = handleServerMessage;
-
-  const ensureSocketAndSend = useCallback(
-    (action: ClientToServerMessage) => {
-      const existing = wsRef.current;
-      if (existing && existing.readyState === WebSocket.OPEN) {
-        existing.send(JSON.stringify(action));
-        return;
-      }
-
-      clearConnectionTimers();
-      pendingActionRef.current = action;
-      intentionalCloseRef.current = false;
-
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const wsUrl = `${protocol}//${window.location.host}/ws`;
-
-      const attemptConnect = (attempt: number) => {
-        if (intentionalCloseRef.current) return;
-
-        if (attempt > 1) {
-          setLobbyStatus(
-            `جاري إعادة محاولة الاتصال (${attempt}/${MAX_CONNECT_ATTEMPTS})...`,
+      channel.on('broadcast', { event: 'commit' }, ({ payload }) => {
+        const data = payload as Partial<CommitPayload> | undefined;
+        if (!data || data.senderId === myId) return;
+        if (typeof data.roundId !== 'number' || !isValidHexHash(data.hash)) {
+          cancelRoundAsCheatRef.current(
+            roundIdRef.current,
+            'تم إلغاء الجولة: تنسيق تشفير غير صالح (محاولة غش محتملة) ⚠️',
           );
+          return;
+        }
+        if (data.roundId !== roundIdRef.current) return;
+        if (oppRoundRef.current?.roundId === data.roundId && oppRoundRef.current.hash) {
+          return;
         }
 
-        const ws = new WebSocket(wsUrl);
-        wsRef.current = ws;
-        let settled = false;
+        oppRoundRef.current = {
+          roundId: data.roundId,
+          hash: data.hash,
+          reveal: null,
+        };
+        setOpponentReady(true);
+        setOppTag('جاهز ✅');
+        if (!myRoundRef.current) {
+          setResultText('خصمك اختار (مشفر)! دورك الحين ⚡');
+          setIntegrityNote(`استُلم commit الخصم: #${shortHash(data.hash)}`);
+        } else {
+          void sendRevealIfReadyRef.current();
+        }
+        cyberAudio.playShakeTick(2);
+      });
 
-        const scheduleRetry = () => {
-          if (settled || intentionalCloseRef.current) return;
-          settled = true;
-          clearConnectionTimers();
-          if (wsRef.current === ws) {
-            wsRef.current = null;
+      channel.on('broadcast', { event: 'reveal' }, ({ payload }) => {
+        const data = payload as Partial<RevealPayload> | undefined;
+        if (!data || data.senderId === myId) return;
+        if (data.roundId !== roundIdRef.current) return;
+        const oppData = oppRoundRef.current;
+        if (!oppData || oppData.roundId !== data.roundId || !oppData.hash) {
+          cancelRoundAsCheatRef.current(
+            roundIdRef.current,
+            'تم إلغاء الجولة: وصل كشف بدون commit مسبق (محاولة غش محتملة) ⚠️',
+          );
+          return;
+        }
+        if (oppData.reveal) return;
+
+        oppData.reveal = {
+          senderId: String(data.senderId),
+          roundId: data.roundId,
+          choice: data.choice as ChoiceKey,
+          salt: String(data.salt ?? ''),
+        };
+
+        void attemptResolveRoundRef.current(data.roundId);
+      });
+
+      channel.on('broadcast', { event: 'reset' }, ({ payload }) => {
+        if ((payload as { senderId?: string } | undefined)?.senderId === myId) {
+          return;
+        }
+        applyResetState();
+      });
+
+      channel.subscribe(async (status) => {
+        if (status === 'SUBSCRIBED') {
+          if (joinTimeoutRef.current !== null) {
+            window.clearTimeout(joinTimeoutRef.current);
+            joinTimeoutRef.current = null;
           }
+          isJoiningRef.current = false;
+
           try {
-            ws.close();
+            await channel.track({ playerId: myId, joinedAt });
           } catch {
-            // Ignore close errors on failed attempts.
+            // Presence track retry handled silently.
           }
 
-          if (attempt < MAX_CONNECT_ATTEMPTS) {
-            retryTimerRef.current = window.setTimeout(() => {
-              attemptConnect(attempt + 1);
-            }, RETRY_DELAY_MS);
-          } else {
-            setIsConnecting(false);
-            setLobbyStatus('تعذر الاتصال بخادم اللعب، حاول مجدداً.');
+          setIsConnecting(false);
+          setLobbyStatus('');
+          setRoomCode(code);
+          setScreen('room');
+          setRoundId(1);
+          roundIdRef.current = 1;
+          myRoundRef.current = null;
+          oppRoundRef.current = null;
+          resolvingRoundRef.current = null;
+          setMyScore(0);
+          setOppScore(0);
+          setDraws(0);
+          setMyChoice(null);
+          setMyCommitShort('');
+          setOpponentReady(false);
+          setIsRevealing(false);
+          setLastOutcome(null);
+          setIntegrityNote('حماية Commit–Reveal (SHA-256) مفعّلة');
+          setPlayerHand('✊');
+          setOppHand(hadOpponentRef.current ? '✊' : '❓');
+          setPlayerTag('اختيارك');
+          setOppTag(hadOpponentRef.current ? 'متصل' : 'في الانتظار...');
+          setResultText(
+            hadOpponentRef.current
+              ? 'تم الاتصال! اختر حركتك الآن 🔥'
+              : `بانتظار دخول خويك بالرمز: ${code}`,
+          );
+          cyberAudio.playReset();
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          if (joinTimeoutRef.current !== null) {
+            window.clearTimeout(joinTimeoutRef.current);
+            joinTimeoutRef.current = null;
           }
-        };
-
-        connectTimerRef.current = window.setTimeout(() => {
-          if (!settled && ws.readyState !== WebSocket.OPEN) {
-            scheduleRetry();
-          }
-        }, CONNECT_TIMEOUT_MS);
-
-        ws.onopen = () => {
-          if (settled) {
-            ws.close();
-            return;
-          }
-          settled = true;
-          clearConnectionTimers();
-          const pending = pendingActionRef.current;
-          pendingActionRef.current = null;
-          if (pending && ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify(pending));
-          }
-        };
-
-        ws.onmessage = (event) => {
-          try {
-            const parsed = JSON.parse(String(event.data)) as ServerToClientMessage;
-            handleServerMessageRef.current(parsed);
-          } catch {
-            // Ignore malformed server frames.
-          }
-        };
-
-        ws.onerror = () => {
-          if (!settled) {
-            scheduleRetry();
-          }
-        };
-
-        ws.onclose = () => {
-          if (!settled) {
-            scheduleRetry();
-            return;
-          }
-          if (wsRef.current === ws) {
-            wsRef.current = null;
-          }
-          if (!intentionalCloseRef.current) {
-            setIsConnecting(false);
-            setOpponentConnected(false);
-            setResultText('انقطع الاتصال بالخادم، أعد الدخول للغرفة.');
-          }
-        };
-      };
-
-      attemptConnect(1);
+          isJoiningRef.current = false;
+          setIsConnecting(false);
+          setLobbyStatus('تعذر الاتصال بغرفة Supabase Realtime، حاول مجدداً.');
+          void leaveChannel();
+        }
+      });
     },
-    [clearConnectionTimers],
+    [applyResetState, clearRoundTimers, leaveChannel],
   );
 
   const handleCreateRoom = () => {
-    setLobbyStatus('جاري إنشاء الغرفة...');
-    setIsConnecting(true);
-    ensureSocketAndSend({ type: 'create_room' });
+    const newCode = generateRoomCode(new Set());
+    void connectToRoom(newCode, true);
   };
 
   const handleJoinRoom = (event?: FormEvent) => {
@@ -473,47 +670,98 @@ export function OnlineArena({
       setLobbyStatus('اكتب رمز الغرفة أولاً!');
       return;
     }
-    setLobbyStatus('جاري الاتصال بالغرفة...');
-    setIsConnecting(true);
-    ensureSocketAndSend({ type: 'join_room', code: cleaned });
+    void connectToRoom(cleaned, false);
   };
 
   const handleChoice = useCallback(
-    (choice: ChoiceKey) => {
-      if (!opponentConnected || myChoice || isRevealing) {
+    async (choice: ChoiceKey) => {
+      const channel = channelRef.current;
+      if (
+        !channel ||
+        !opponentConnected ||
+        myRoundRef.current !== null ||
+        isRevealing
+      ) {
         return;
       }
+
+      const activeRoundId = roundIdRef.current;
+      const salt = generateSalt();
+      const hash = await computeCommitHash(choice, salt, activeRoundId);
+
+      // Lock locally immediately so choice cannot be changed after committing.
+      myRoundRef.current = {
+        roundId: activeRoundId,
+        choice,
+        salt,
+        hash,
+        revealSent: false,
+      };
       setMyChoice(choice);
+      setMyCommitShort(shortHash(hash));
       setPlayerHand('🔒');
       setPlayerTag('جاهز ✅');
+      setIntegrityNote(`تم إرسال commit: #${shortHash(hash)}`);
       setResultText(
-        opponentReady ? 'جاري كشف النتيجة...' : 'تم الاختيار! بانتظار خصمك...',
+        oppRoundRef.current?.hash
+          ? 'جاري التحقق من التشفير...'
+          : 'تم قفل اختيارك! بانتظار خصمك...',
       );
-      ensureSocketAndSend({ type: 'choice', choice });
+      cyberAudio.playShakeTick(1);
+
+      try {
+        await channel.send({
+          type: 'broadcast',
+          event: 'commit',
+          payload: {
+            senderId: playerIdRef.current,
+            roundId: activeRoundId,
+            hash,
+          } satisfies CommitPayload,
+        });
+      } catch {
+        cancelRoundAsCheat(activeRoundId, 'تعذر إرسال التشفير، أعد المحاولة.');
+        return;
+      }
+
+      if (oppRoundRef.current?.roundId === activeRoundId && oppRoundRef.current.hash) {
+        void sendRevealIfReady();
+      }
     },
-    [ensureSocketAndSend, isRevealing, myChoice, opponentConnected, opponentReady],
+    [cancelRoundAsCheat, isRevealing, opponentConnected, sendRevealIfReady],
   );
 
-  const handleReset = () => {
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(
-        JSON.stringify({ type: 'reset' } satisfies ClientToServerMessage),
-      );
+  const handleReset = async () => {
+    applyResetState();
+    const channel = channelRef.current;
+    if (channel) {
+      try {
+        await channel.send({
+          type: 'broadcast',
+          event: 'reset',
+          payload: { senderId: playerIdRef.current },
+        });
+      } catch {
+        // Ignore broadcast errors on reset.
+      }
     }
   };
 
   const handleLeave = () => {
-    clearTimers();
-    closeSocket();
+    clearAllTimers();
+    void leaveChannel();
     setScreen('lobby');
     setRoomCode('');
     setLobbyStatus('');
     setIsConnecting(false);
     setOpponentConnected(false);
     setMyChoice(null);
+    setMyCommitShort('');
     setOpponentReady(false);
     setIsRevealing(false);
     setLastOutcome(null);
+    setIntegrityNote('');
+    setRoundId(1);
     setMyScore(0);
     setOppScore(0);
     setDraws(0);
@@ -548,11 +796,11 @@ export function OnlineArena({
         return;
       }
       if (event.key === '1') {
-        handleChoice('rock');
+        void handleChoice('rock');
       } else if (event.key === '2') {
-        handleChoice('paper');
+        void handleChoice('paper');
       } else if (event.key === '3') {
-        handleChoice('scissors');
+        void handleChoice('scissors');
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -562,12 +810,48 @@ export function OnlineArena({
   if (screen === 'lobby') {
     return (
       <div className="flex flex-col gap-4" data-testid="online-lobby">
+        {!supabaseStatus.isConfigured && (
+          <div
+            role="alert"
+            data-testid="supabase-missing-alert"
+            className="rounded-[20px] border border-[#ffdd00]/50 bg-[#ffdd00]/10 p-4 text-right text-sm leading-relaxed text-[#fff2b2]"
+          >
+            <div className="mb-1.5 flex items-center gap-2 font-extrabold text-[#ffdd00]">
+              <AlertTriangle size={18} aria-hidden="true" />
+              <span>يلزم إعداد Supabase Realtime لتشغيل الغرف أونلاين</span>
+            </div>
+            <p className="text-xs text-[#fff6cc]/90">
+              أضف المتغيرين{' '}
+              <code dir="ltr" className="font-mono font-bold text-[#00f3ff]">
+                VITE_SUPABASE_URL
+              </code>{' '}
+              و{' '}
+              <code dir="ltr" className="font-mono font-bold text-[#00f3ff]">
+                VITE_SUPABASE_ANON_KEY
+              </code>{' '}
+              في إعدادات البيئة لتفعيل اللعب المباشر بين لاعبين مع حماية Commit–Reveal.
+            </p>
+            {onSwitchToCpu && (
+              <div className="mt-3 flex justify-start">
+                <button
+                  type="button"
+                  onClick={onSwitchToCpu}
+                  className="ctrl-btn focus-ring inline-flex min-h-9 cursor-pointer items-center gap-1.5 rounded-xl border-[#00f3ff]/45 bg-[#00f3ff]/12 px-3.5 py-1.5 text-xs font-bold text-white"
+                >
+                  <Bot size={14} aria-hidden="true" />
+                  <span>العب الآن ضد الذكاء</span>
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
         <div className="flex flex-col gap-3 rounded-[20px] border border-white/10 bg-black/40 p-5">
           <button
             type="button"
-            disabled={isConnecting}
+            disabled={isConnecting || !supabaseStatus.isConfigured}
             onClick={handleCreateRoom}
-            className="btn-create focus-ring inline-flex min-h-12 w-full cursor-pointer items-center justify-center gap-2 rounded-[14px] px-5 py-3 text-base font-extrabold text-white disabled:cursor-not-allowed disabled:opacity-60"
+            className="btn-create focus-ring inline-flex min-h-12 w-full cursor-pointer items-center justify-center gap-2 rounded-[14px] px-5 py-3 text-base font-extrabold text-white disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Plus size={19} strokeWidth={2.6} aria-hidden="true" />
             <span>إنشاء غرفة جديدة</span>
@@ -596,23 +880,29 @@ export function OnlineArena({
             type="text"
             dir="ltr"
             autoComplete="off"
-            maxLength={6}
+            maxLength={5}
+            disabled={!supabaseStatus.isConfigured}
             value={joinInput}
-            onChange={(e) => setJoinInput(normalizeRoomCode(e.target.value))}
-            placeholder="أدخل رمز الغرفة هنا"
-            className="room-input w-full rounded-[14px] px-4 py-3 text-center text-xl font-black uppercase"
+            onChange={(e) => setJoinInput(normalizeRoomCode(e.target.value).slice(0, 5))}
+            placeholder="أدخل رمز الغرفة (5 أحرف)"
+            className="room-input w-full rounded-[14px] px-4 py-3 text-center text-xl font-black uppercase disabled:opacity-50"
           />
           <button
             type="submit"
-            disabled={isConnecting}
-            className="btn-join focus-ring inline-flex min-h-12 w-full cursor-pointer items-center justify-center gap-2 rounded-[14px] px-5 py-3 text-base font-extrabold text-white disabled:cursor-not-allowed disabled:opacity-60"
+            disabled={isConnecting || !supabaseStatus.isConfigured}
+            className="btn-join focus-ring inline-flex min-h-12 w-full cursor-pointer items-center justify-center gap-2 rounded-[14px] px-5 py-3 text-base font-extrabold text-white disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Rocket size={18} aria-hidden="true" />
             <span>انضمام للغرفة</span>
           </button>
         </form>
 
-        <div className="flex items-center justify-center pt-1">
+        <div className="flex flex-wrap items-center justify-center gap-2 pt-1 text-xs font-semibold text-[#c9cfff]/80">
+          <ShieldCheck size={14} className="text-[#00ff88]" aria-hidden="true" />
+          <span>حماية ضد الغش بتشفير Commit–Reveal (SHA-256)</span>
+        </div>
+
+        <div className="flex items-center justify-center">
           <button
             type="button"
             id="sound-btn"
@@ -639,9 +929,11 @@ export function OnlineArena({
         ? 'hand-orb-lose'
         : lastOutcome === 'draw'
           ? 'hand-orb-draw'
-          : myChoice !== null && !isRevealing
-            ? 'ready-glow'
-            : '';
+          : lastOutcome === 'cheat'
+            ? 'hand-orb-draw'
+            : myChoice !== null && !isRevealing
+              ? 'ready-glow'
+              : '';
 
   const oppOrbStateClass =
     lastOutcome === 'lose'
@@ -650,24 +942,26 @@ export function OnlineArena({
         ? 'hand-orb-lose'
         : lastOutcome === 'draw'
           ? 'hand-orb-draw'
-          : opponentReady && !isRevealing
-            ? 'ready-glow'
-            : '';
+          : lastOutcome === 'cheat'
+            ? 'hand-orb-draw'
+            : opponentReady && !isRevealing
+              ? 'ready-glow'
+              : '';
 
   const resultToneClass =
     lastOutcome === 'win'
       ? 'win-text scale-[1.04]'
       : lastOutcome === 'lose'
         ? 'lose-text'
-        : lastOutcome === 'draw'
+        : lastOutcome === 'draw' || lastOutcome === 'cheat'
           ? 'draw-text'
           : 'text-white';
 
-  const canPick = opponentConnected && !myChoice && !isRevealing;
+  const canPick = opponentConnected && !myChoice && !isRevealing && lastOutcome !== 'cheat';
 
   return (
     <div data-testid="online-room">
-      <div className="mb-4 flex items-center justify-center">
+      <div className="mb-4 flex flex-wrap items-center justify-center gap-2.5">
         <button
           type="button"
           onClick={handleCopyCode}
@@ -685,6 +979,9 @@ export function OnlineArena({
             <Copy size={15} aria-hidden="true" />
           )}
         </button>
+        <span className="text-xs font-semibold text-[#c9cfff]/80 tabular-nums">
+          الجولة #{roundId}
+        </span>
       </div>
 
       <section
@@ -732,7 +1029,7 @@ export function OnlineArena({
             data-testid="player-hand"
             aria-label={`اختيارك: ${playerHand}`}
             className={`hand-orb-player flex h-24 w-24 items-center justify-center rounded-full border-2 bg-black/45 text-[3.8rem] leading-none transition-all duration-300 sm:h-28 sm:w-28 sm:text-[4.5rem] ${
-              isRevealing ? 'shake-player' : popKey > 0 && lastOutcome ? 'pop-in' : ''
+              isRevealing ? 'shake-player' : popKey > 0 && lastOutcome && lastOutcome !== 'cheat' ? 'pop-in' : ''
             } ${playerOrbStateClass}`}
           >
             {playerHand}
@@ -748,7 +1045,7 @@ export function OnlineArena({
             data-testid="opponent-hand"
             aria-label={`اختيار الخصم: ${oppHand}`}
             className={`hand-orb-cpu flex h-24 w-24 items-center justify-center rounded-full border-2 bg-black/45 text-[3.8rem] leading-none transition-all duration-300 sm:h-28 sm:w-28 sm:text-[4.5rem] ${
-              isRevealing ? 'shake-cpu' : popKey > 0 && lastOutcome ? 'pop-in' : ''
+              isRevealing ? 'shake-cpu' : popKey > 0 && lastOutcome && lastOutcome !== 'cheat' ? 'pop-in' : ''
             } ${oppOrbStateClass}`}
           >
             {oppHand}
@@ -763,10 +1060,26 @@ export function OnlineArena({
         role="status"
         aria-live="polite"
         data-testid="result-text"
-        className={`mb-5 flex min-h-[46px] items-center justify-center text-xl font-extrabold transition-all duration-200 sm:text-[1.4rem] ${resultToneClass}`}
+        className={`mb-1.5 flex min-h-[44px] items-center justify-center text-lg font-extrabold transition-all duration-200 sm:text-[1.3rem] ${resultToneClass}`}
       >
         {resultText}
       </div>
+
+      {integrityNote && (
+        <p className="mb-4 flex items-center justify-center gap-1.5 text-xs font-semibold text-[#c9cfff]/80">
+          {lastOutcome === 'cheat' ? (
+            <AlertTriangle size={13} className="text-[#ffdd00]" aria-hidden="true" />
+          ) : (
+            <Lock size={12} className="text-[#00ff88]" aria-hidden="true" />
+          )}
+          <span dir="auto">{integrityNote}</span>
+          {myCommitShort && lastOutcome === null && !integrityNote.includes('#') && (
+            <span dir="ltr" className="font-mono text-[#00f3ff]">
+              #{myCommitShort}
+            </span>
+          )}
+        </p>
+      )}
 
       <section
         aria-label="خيارات اللعب"
@@ -781,7 +1094,7 @@ export function OnlineArena({
               type="button"
               data-choice={key}
               disabled={!canPick}
-              onClick={() => handleChoice(key)}
+              onClick={() => void handleChoice(key)}
               aria-label={`${item.name} (مفتاح ${item.shortcut})`}
               className={`choice-btn focus-ring flex min-h-[108px] cursor-pointer flex-col items-center justify-center gap-1.5 rounded-[22px] px-2 py-4 text-white disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-[116px] ${
                 isSelected ? 'choice-btn-selected' : ''
@@ -803,7 +1116,7 @@ export function OnlineArena({
           data-testid="online-draws-summary"
           className="mb-4 text-xs font-semibold text-[#c9cfff] tabular-nums"
         >
-          الجولات: {myScore + oppScore + draws} · التعادلات: {draws}
+          الجولات المحسوبة: {myScore + oppScore + draws} · التعادلات: {draws}
         </div>
       )}
 
@@ -811,8 +1124,8 @@ export function OnlineArena({
         <button
           type="button"
           id="reset-btn"
-          disabled={!opponentConnected && myScore === 0 && oppScore === 0}
-          onClick={handleReset}
+          disabled={!opponentConnected && myScore === 0 && oppScore === 0 && draws === 0}
+          onClick={() => void handleReset()}
           className="ctrl-btn focus-ring inline-flex min-h-11 cursor-pointer items-center justify-center gap-2 rounded-[14px] px-4 py-2.5 text-sm font-bold whitespace-nowrap text-white disabled:cursor-not-allowed disabled:opacity-50"
         >
           <RotateCcw size={16} aria-hidden="true" />

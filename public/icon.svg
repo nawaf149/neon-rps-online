@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <radialGradient id="bg" cx="25%" cy="20%" r="90%">
+      <stop offset="0%" stop-color="#1a103c" />
+      <stop offset="55%" stop-color="#090a16" />
+      <stop offset="100%" stop-color="#05060f" />
+    </radialGradient>
+    <linearGradient id="ring" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#00f3ff" />
+      <stop offset="50%" stop-color="#9d4edd" />
+      <stop offset="100%" stop-color="#ff007f" />
+    </linearGradient>
+    <linearGradient id="tri" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#00f3ff" />
+      <stop offset="55%" stop-color="#ff007f" />
+      <stop offset="100%" stop-color="#ffdd00" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="108" fill="url(#bg)" />
+  <circle cx="256" cy="256" r="188" stroke="url(#ring)" stroke-width="18" fill="rgba(0,0,0,0.28)" />
+  <polygon points="256,122 374,328 138,328" stroke="url(#tri)" stroke-width="16" stroke-linejoin="round" fill="none" />
+  <circle cx="256" cy="122" r="28" fill="#090a16" stroke="#00f3ff" stroke-width="12" />
+  <circle cx="374" cy="328" r="28" fill="#090a16" stroke="#ff007f" stroke-width="12" />
+  <circle cx="138" cy="328" r="28" fill="#090a16" stroke="#ffdd00" stroke-width="12" />
+  <text x="256" y="294" text-anchor="middle" fill="#ffffff" font-family="Arial, sans-serif" font-size="88" font-weight="900">VS</text>
+</svg>

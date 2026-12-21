@@ -11,6 +11,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { MatchOverModal } from './components/MatchOverModal';
 import { OnlineArena } from './components/OnlineArena';
+import { PWAInstallControl } from './components/PWAInstallControl';
 import {
   ParticleCanvas,
   type ParticleCanvasHandle,
@@ -348,6 +349,10 @@ export default function App() {
             </button>
           </div>
 
+          <div className="mt-2.5 flex items-center justify-center">
+            <PWAInstallControl />
+          </div>
+
           {arenaMode === 'cpu' && (
             <>
               <div
@@ -390,6 +395,7 @@ export default function App() {
             onToggleSound={toggleSound}
             onBurst={handleBurst}
             onStateChange={setOnlineState}
+            onSwitchToCpu={() => setArenaMode('cpu')}
           />
         ) : (
           <>
